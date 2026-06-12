@@ -1,0 +1,220 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+
+// ===================== KONFIGURATION =====================
+const char* WIFI_SSID     = "DEIN_WLAN_NAME";
+const char* WIFI_PASSWORD = "DEIN_WLAN_PASSWORT";
+const char* MQTT_SERVER   = "192.168.1.XXX";  // IP deines Home Assistant
+const int   MQTT_PORT     = 1883;
+const char* MQTT_USER     = "mqtt_user";       // Mosquitto User
+const char* MQTT_PASS     = "mqtt_pass";
+
+// Geraete-ID (eindeutig, wenn mehrere ESP32 laufen)
+const char* DEVICE_ID = "pflanze_01";
+
+// Pins
+const int SENSOR_PIN = 34;   // ADC1 — analog
+const int RELAY_PIN  = 26;   // LOW = Pumpe an (bei most relay modules)
+
+// Kalibrierung Bodenfeuchte-Sensor
+// Werte mit trockenem und nassen Sensor messen und hier eintragen:
+const int SENSOR_DRY = 2800;  // ADC-Wert bei trockenem Boden
+const int SENSOR_WET = 1200;  // ADC-Wert bei nassem Boden (Wasser)
+
+// Intervalle
+const unsigned long SENSOR_INTERVAL = 30000;  // Messung alle 30 Sekunden
+const unsigned long PUMP_MAX_ON     = 10000;  // Pumpe max. 10 Sekunden am Stueck
+
+// Auto-Bewaesserung (kann auch per HA gesteuert werden)
+const int  AUTO_WATER_THRESHOLD = 30;  // Prozent — unter diesem Wert pumpen
+bool autoWateringEnabled = false;       // Standardmaessig aus, per HA einschalten
+// =========================================================
+
+// MQTT Topics
+char topic_moisture[60];
+char topic_pump_cmd[60];
+char topic_pump_state[60];
+char topic_auto_cmd[60];
+char topic_auto_state[60];
+char topic_config_moisture[80];
+char topic_config_pump[80];
+char topic_config_auto[80];
+
+WiFiClient   espClient;
+PubSubClient mqtt(espClient);
+
+bool pumpState = false;
+unsigned long pumpStartTime = 0;
+unsigned long lastSensorRead = 0;
+
+void buildTopics() {
+  snprintf(topic_moisture,      sizeof(topic_moisture),      "homeassistant/sensor/%s/moisture/state",          DEVICE_ID);
+  snprintf(topic_pump_cmd,      sizeof(topic_pump_cmd),      "homeassistant/switch/%s/pump/set",                DEVICE_ID);
+  snprintf(topic_pump_state,    sizeof(topic_pump_state),    "homeassistant/switch/%s/pump/state",              DEVICE_ID);
+  snprintf(topic_auto_cmd,      sizeof(topic_auto_cmd),      "homeassistant/switch/%s/auto_water/set",          DEVICE_ID);
+  snprintf(topic_auto_state,    sizeof(topic_auto_state),    "homeassistant/switch/%s/auto_water/state",        DEVICE_ID);
+  snprintf(topic_config_moisture, sizeof(topic_config_moisture), "homeassistant/sensor/%s/moisture/config",     DEVICE_ID);
+  snprintf(topic_config_pump,   sizeof(topic_config_pump),   "homeassistant/switch/%s/pump/config",             DEVICE_ID);
+  snprintf(topic_config_auto,   sizeof(topic_config_auto),   "homeassistant/switch/%s/auto_water/config",       DEVICE_ID);
+}
+
+void setPump(bool on) {
+  pumpState = on;
+  digitalWrite(RELAY_PIN, on ? LOW : HIGH);  // LOW = an (aktiv-LOW relay)
+  mqtt.publish(topic_pump_state, on ? "ON" : "OFF", true);
+  Serial.printf("Pumpe: %s\n", on ? "AN" : "AUS");
+  if (on) pumpStartTime = millis();
+}
+
+int readMoisture() {
+  // Mehrfach messen und mitteln (ESP32 ADC rauscht etwas)
+  long sum = 0;
+  for (int i = 0; i < 10; i++) {
+    sum += analogRead(SENSOR_PIN);
+    delay(10);
+  }
+  int raw = sum / 10;
+  int percent = map(raw, SENSOR_DRY, SENSOR_WET, 0, 100);
+  return constrain(percent, 0, 100);
+}
+
+// Home Assistant MQTT Auto-Discovery
+void publishDiscovery() {
+  StaticJsonDocument<512> doc;
+  char payload[512];
+
+  // --- Bodenfeuchte-Sensor ---
+  doc.clear();
+  doc["name"]                = "Bodenfeuchte";
+  doc["unique_id"]           = String(DEVICE_ID) + "_moisture";
+  doc["state_topic"]         = topic_moisture;
+  doc["unit_of_measurement"] = "%";
+  doc["icon"]                = "mdi:water-percent";
+  doc["device_class"]        = "moisture";
+  doc["value_template"]      = "{{ value_json.moisture }}";
+  JsonObject dev = doc.createNestedObject("device");
+  dev["identifiers"][0]      = DEVICE_ID;
+  dev["name"]                = "Pflanzen-Bewaesserung";
+  dev["model"]               = "ESP32 WROOM";
+  dev["manufacturer"]        = "DIY";
+  serializeJson(doc, payload);
+  mqtt.publish(topic_config_moisture, payload, true);
+
+  // --- Pumpen-Schalter ---
+  doc.clear();
+  doc["name"]           = "Pumpe";
+  doc["unique_id"]      = String(DEVICE_ID) + "_pump";
+  doc["command_topic"]  = topic_pump_cmd;
+  doc["state_topic"]    = topic_pump_state;
+  doc["icon"]           = "mdi:water-pump";
+  dev = doc.createNestedObject("device");
+  dev["identifiers"][0] = DEVICE_ID;
+  serializeJson(doc, payload);
+  mqtt.publish(topic_config_pump, payload, true);
+
+  // --- Auto-Bewaesserung Schalter ---
+  doc.clear();
+  doc["name"]           = "Auto-Bewaesserung";
+  doc["unique_id"]      = String(DEVICE_ID) + "_auto";
+  doc["command_topic"]  = topic_auto_cmd;
+  doc["state_topic"]    = topic_auto_state;
+  doc["icon"]           = "mdi:robot";
+  dev = doc.createNestedObject("device");
+  dev["identifiers"][0] = DEVICE_ID;
+  serializeJson(doc, payload);
+  mqtt.publish(topic_config_auto, payload, true);
+
+  Serial.println("MQTT Discovery veroeffentlicht");
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  Serial.printf("MQTT [%s]: %s\n", topic, msg.c_str());
+
+  if (String(topic) == topic_pump_cmd) {
+    if (msg == "ON")  setPump(true);
+    if (msg == "OFF") setPump(false);
+  }
+  if (String(topic) == topic_auto_cmd) {
+    autoWateringEnabled = (msg == "ON");
+    mqtt.publish(topic_auto_state, autoWateringEnabled ? "ON" : "OFF", true);
+  }
+}
+
+void connectWifi() {
+  Serial.printf("Verbinde mit %s", WIFI_SSID);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.printf("\nWiFi verbunden: %s\n", WiFi.localIP().toString().c_str());
+}
+
+void connectMQTT() {
+  char clientId[40];
+  snprintf(clientId, sizeof(clientId), "esp32_%s", DEVICE_ID);
+  while (!mqtt.connected()) {
+    Serial.print("Verbinde mit MQTT...");
+    if (mqtt.connect(clientId, MQTT_USER, MQTT_PASS)) {
+      Serial.println("verbunden");
+      mqtt.subscribe(topic_pump_cmd);
+      mqtt.subscribe(topic_auto_cmd);
+      publishDiscovery();
+      // Initialen Zustand senden
+      mqtt.publish(topic_pump_state,  "OFF", true);
+      mqtt.publish(topic_auto_state, "OFF", true);
+    } else {
+      Serial.printf("Fehler rc=%d, erneuter Versuch in 5s\n", mqtt.state());
+      delay(5000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, HIGH);  // Pumpe aus (aktiv-LOW)
+
+  buildTopics();
+  connectWifi();
+  mqtt.setServer(MQTT_SERVER, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+  connectMQTT();
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) connectWifi();
+  if (!mqtt.connected()) connectMQTT();
+  mqtt.loop();
+
+  // Pumpen-Sicherheitsabschaltung
+  if (pumpState && (millis() - pumpStartTime > PUMP_MAX_ON)) {
+    Serial.println("Pumpen-Timeout — Sicherheitsabschaltung");
+    setPump(false);
+  }
+
+  // Sensor-Messung
+  if (millis() - lastSensorRead >= SENSOR_INTERVAL) {
+    lastSensorRead = millis();
+    int moisture = readMoisture();
+    Serial.printf("Bodenfeuchte: %d%%\n", moisture);
+
+    // JSON-Payload an HA senden
+    char payload[32];
+    snprintf(payload, sizeof(payload), "{\"moisture\":%d}", moisture);
+    mqtt.publish(topic_moisture, payload);
+
+    // Auto-Bewaesserung
+    if (autoWateringEnabled && !pumpState && moisture < AUTO_WATER_THRESHOLD) {
+      Serial.printf("Zu trocken (%d%%) — starte Pumpe\n", moisture);
+      setPump(true);
+    }
+    if (pumpState && moisture >= AUTO_WATER_THRESHOLD + 5) {
+      Serial.println("Feucht genug — stoppe Pumpe");
+      setPump(false);
+    }
+  }
+}
